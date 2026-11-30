@@ -42,7 +42,7 @@
           <div class="source-tabs" role="tablist" aria-label="Choose input source"><button class="source-tab" id="text-tab" type="button" role="tab" aria-selected="true" aria-controls="text-source">Paste text</button><button class="source-tab" id="file-tab" type="button" role="tab" aria-selected="false" aria-controls="file-source">Use a text file</button></div>
           <div id="text-source" class="source-panel" role="tabpanel" aria-labelledby="text-tab"><textarea class="textarea" id="test" spellcheck="false" maxlength="100000">Send a note to alex@example.com or team+updates@studio.io.
 This one is missing a domain: name@</textarea><div class="under-row"><button class="text-button" id="sample" type="button">Load a different example</button><span class="count" id="char-count">0 characters</span></div></div>
-          <div id="file-source" class="source-panel" role="tabpanel" aria-labelledby="file-tab" hidden><label class="file-drop" for="file-input"><span><strong>Choose a text file</strong><span>TXT, CSV, JSON, MD, LOG or similar text file · up to 100 KB</span></span></label><input class="file-input" id="file-input" type="file" accept=".txt,.csv,.json,.md,.log,text/plain,text/csv,application/json"><p class="file-info" id="file-info">No file loaded. Its contents stay in this browser.</p><p class="inline-error" id="file-error" hidden></p></div>
+          <div id="file-source" class="source-panel" role="tabpanel" aria-labelledby="file-tab" hidden><label class="file-drop" for="file-input"><span><strong>Choose a text file</strong><span>TXT, CSV, JSON, MD, LOG or similar text file · up to 100 MB</span></span></label><input class="file-input" id="file-input" type="file" accept=".txt,.csv,.json,.md,.log,text/plain,text/csv,application/json"><p class="file-info" id="file-info">No file loaded. Its contents stay in this browser.</p><p class="inline-error" id="file-error" hidden></p></div>
           <div class="section-top" style="margin:21px 0 9px"><span class="plain-label" id="matches-label" style="margin:0">Matches</span><span class="match-summary"><span id="status-dot" class="status-dot" aria-hidden="true"></span><span id="match-count">Checking…</span></span></div>
           <div id="result" class="result" aria-label="Selected text or file with matching portions highlighted"></div>
           <ol class="matches" id="match-list" aria-label="Match details"></ol>
@@ -88,7 +88,8 @@ This one is missing a domain: name@</textarea><div class="under-row"><button cla
   ];
   const $ = id => document.getElementById(id);
   const pattern = $('pattern'), testText = $('test'), fileInput = $('file-input'), flags = [...document.querySelectorAll('.flag-option input')];
-  const state = {matches:[], worker:null, timer:null, serial:0, valid:false, currentRecipe:null, sourceMode:'text', fileName:''};
+  const MAX_FILE_BYTES = 100_000_000;
+  const state = {matches:[], worker:null, workerCleanup:null, timer:null, serial:0, valid:false, currentRecipe:null, sourceMode:'text', file:null, fileName:''};
   const escapeHTML = value => value.replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
   const activeFlags = () => flags.filter(input => input.checked).map(input => input.value).join('');
   const announce = message => { $('result-status').textContent = message; };
@@ -114,6 +115,17 @@ This one is missing a domain: name@</textarea><div class="under-row"><button cla
     $('result').innerHTML = html || '<span class="empty">No text to check.</span>';
     $('match-list').innerHTML = matches.slice(0,100).map((match,index) => `<li><span class="match-index">${String(index+1).padStart(2,'0')} · ${match.index}</span><span class="match-text">${escapeHTML(match.match) || 'Empty match'}</span></li>`).join('');
   }
+  function paintFileMatches(matches){
+    const excerpts=matches.slice(0,5).map((match,index)=>{
+      const continuation=match.length>match.match.length?'…':'';
+      return `<p><span class="match-index">Match ${index+1} · offset ${match.index}</span><br>…${escapeHTML(match.before)}<mark>${escapeHTML(match.match)||'&#8203;'}${continuation}</mark>${escapeHTML(match.after)}…</p>`;
+    }).join('');
+    $('result').innerHTML=excerpts || '<span class="empty">No matches in this file.</span>';
+    $('match-list').innerHTML=matches.slice(0,100).map((match,index)=>{
+      const continuation=match.length>match.match.length?'…':'';
+      return `<li><span class="match-index">${String(index+1).padStart(2,'0')} · ${match.index}</span><span class="match-text">${escapeHTML(match.match)||'Empty match'}${continuation}</span></li>`;
+    }).join('');
+  }
   function showError(message){
     state.valid=false; state.matches=[];
     $('result').textContent=''; $('match-list').replaceChildren(); $('status-dot').classList.add('error');
@@ -122,7 +134,7 @@ This one is missing a domain: name@</textarea><div class="under-row"><button cla
     announce(`Regular expression error: ${message}`);
   }
   function updateSourceDetails(){
-    const input=testText.value, fromFile=state.sourceMode==='file' && state.fileName;
+    const input=testText.value, fromFile=state.sourceMode==='file' && state.file;
     $('char-count').textContent=`${input.length.toLocaleString()} / 100,000 characters`;
     $('matches-label').textContent=fromFile ? `Matches in ${state.fileName}` : 'Matches';
   }
@@ -133,36 +145,47 @@ This one is missing a domain: name@</textarea><div class="under-row"><button cla
     $('text-tab').setAttribute('aria-selected',String(!usingFile));
     $('file-tab').setAttribute('aria-selected',String(usingFile));
     updateSourceDetails();
+    runMatch();
     if(usingFile) fileInput.focus(); else testText.focus();
   }
-  async function loadFile(){
+  function loadFile(){
     const file=fileInput.files?.[0];
     if(!file)return;
+    fileInput.value='';
     $('file-error').hidden=true;
-    if(file.size>100000){$('file-error').textContent='Choose a text file smaller than 100 KB.';$('file-error').hidden=false;fileInput.value='';return;}
-    try {
-      const text=await file.text();
-      if(text.length>100000)throw new Error('This file contains more than 100,000 characters. Choose a smaller text file.');
-      testText.value=text; state.fileName=file.name;
-      $('file-info').textContent=`Loaded ${file.name} · ${text.length.toLocaleString()} characters · kept in this browser.`;
-      updateSourceDetails(); runMatch(); announce(`${file.name} loaded. The generated expression is now tested against its contents.`);
-    } catch(error) { $('file-error').textContent=error.message || 'The selected file could not be read as text.';$('file-error').hidden=false; }
+    state.file=null; state.fileName='';
+    $('file-info').textContent='No file loaded. Its contents stay in this browser.';
+    if(file.size>MAX_FILE_BYTES){
+      $('file-error').textContent='Choose a text file no larger than 100 MB.';
+      $('file-error').hidden=false;
+      updateSourceDetails();
+      if(state.sourceMode==='file')runMatch();
+      return;
+    }
+    state.file=file; state.fileName=file.name;
+    $('file-info').textContent=`Loaded ${file.name} · ${(file.size/1000000).toFixed(1)} MB · read and matched in this browser.`;
+    if(state.sourceMode==='file') { updateSourceDetails(); runMatch(); }
+    else setSourceMode('file');
+    announce(`${file.name} loaded. Its contents stay in this browser.`);
   }
   function runMatch(){
     clearTimeout(state.timer); state.serial++;
-    if(state.worker){state.worker.terminate();state.worker=null;}
-    const source=pattern.value, input=testText.value, selected=activeFlags(), serial=state.serial;
+    if(state.workerCleanup)state.workerCleanup();
+    const source=pattern.value, file=state.sourceMode==='file' ? state.file : null, input=state.sourceMode==='file' ? (file ? null : '') : testText.value, selected=activeFlags(), serial=state.serial;
     updateSourceDetails();
     try { new RegExp(source,selected); }
     catch(error){showError(error.message);return;}
     state.valid=true; $('pattern-error').hidden=true; $('status-dot').classList.remove('error'); $('match-count').textContent='Checking…';
     state.timer=setTimeout(() => {
-      const code = `onmessage = (event) => { const {source, flags, text, serial} = event.data; try { const regex = new RegExp(source, flags); const matches = []; const found = flags.includes('g') ? text.matchAll(regex) : [regex.exec(text)].filter(Boolean); for (const match of found) { matches.push({match:match[0],index:match.index,groups:match.groups || null}); if(matches.length >= 1000) break; } postMessage({serial,matches}); } catch(error) { postMessage({serial,error:error.message}); } };`;
+      const code = `onmessage = async (event) => { const {source, flags, text, file, isFile, serial} = event.data; try { const input = isFile ? await file.text() : text; const regex = new RegExp(source, flags); const matches = []; const found = flags.includes('g') ? input.matchAll(regex) : [regex.exec(input)].filter(Boolean); for (const match of found) { const value = match[0]; if (isFile) { const start = Math.max(0, match.index - 80); matches.push({match:value.slice(0,200),length:value.length,index:match.index,before:input.slice(start,match.index),after:input.slice(match.index + value.length,match.index + value.length + 80)}); } else matches.push({match:value,index:match.index}); if(matches.length >= 1000) break; } postMessage({serial,matches}); } catch(error) { postMessage({serial,error:error.message}); } };`;
       const blob=new Blob([code],{type:'text/javascript'}), url=URL.createObjectURL(blob), worker=new Worker(url); state.worker=worker;
-      const timeout=setTimeout(()=>{if(state.serial===serial){worker.terminate();state.worker=null;URL.revokeObjectURL(url);$('match-count').textContent='Pattern took too long';$('status-dot').classList.add('error');$('pattern-error').textContent='This expression took too long to check. Simplify it and try again.';$('pattern-error').hidden=false;announce('Pattern matching stopped because it took too long. Simplify the expression and try again.');}},700);
-      worker.onmessage=event=>{clearTimeout(timeout);URL.revokeObjectURL(url);worker.terminate();if(state.serial!==event.data.serial)return;state.worker=null;if(event.data.error){showError(event.data.error);return;}state.matches=event.data.matches;paintMatches(input,state.matches);const count=state.matches.length, cap=count===1000?' · limit reached':'';$('match-count').textContent=`${count} match${count===1?'':'es'}${cap}`;announce(`${count} match${count===1?'':'es'} found.`);};
-      worker.onerror=()=>{clearTimeout(timeout);worker.terminate();URL.revokeObjectURL(url);state.worker=null;$('match-count').textContent='Could not run pattern';$('status-dot').classList.add('error');announce('The expression could not be run.');};
-      worker.postMessage({source,flags:selected,text:input,serial});
+      let timeout;
+      const cleanup=()=>{clearTimeout(timeout);worker.terminate();URL.revokeObjectURL(url);if(state.worker===worker)state.worker=null;if(state.workerCleanup===cleanup)state.workerCleanup=null;};
+      state.workerCleanup=cleanup;
+      timeout=setTimeout(()=>{if(state.serial===serial){cleanup();state.matches=[];$('result').replaceChildren();$('match-list').replaceChildren();$('match-count').textContent='Pattern took too long';$('status-dot').classList.add('error');$('pattern-error').textContent='This expression took too long to check. Simplify it and try again.';$('pattern-error').hidden=false;announce('Pattern matching stopped because it took too long. Simplify the expression and try again.');}},file ? 60000 : 700);
+      worker.onmessage=event=>{cleanup();if(state.serial!==event.data.serial)return;if(event.data.error){if(file){state.matches=[];$('result').replaceChildren();$('match-list').replaceChildren();$('match-count').textContent='Could not read file';$('status-dot').classList.add('error');$('pattern-error').textContent=event.data.error;$('pattern-error').hidden=false;announce(`Could not read ${file.name}: ${event.data.error}`);}else showError(event.data.error);return;}state.matches=event.data.matches;if(file)paintFileMatches(state.matches);else paintMatches(input,state.matches);const count=state.matches.length, cap=count===1000?' · limit reached':'';$('match-count').textContent=`${count} match${count===1?'':'es'}${cap}`;announce(`${count} match${count===1?'':'es'} found.`);};
+      worker.onerror=()=>{cleanup();state.matches=[];$('result').replaceChildren();$('match-list').replaceChildren();$('match-count').textContent=file?'Could not check file':'Could not run pattern';$('status-dot').classList.add('error');announce(file?`Could not check ${file.name}.`:'The expression could not be run.');};
+      worker.postMessage({source,flags:selected,text:input,file,isFile:Boolean(file),serial});
     },120);
   }
   async function copyExpression(){
@@ -176,11 +199,12 @@ This one is missing a domain: name@</textarea><div class="under-row"><button cla
   $('text-tab').addEventListener('click',()=>setSourceMode('text'));
   $('file-tab').addEventListener('click',()=>setSourceMode('file'));
   fileInput.addEventListener('change',loadFile);
-  $('sample').addEventListener('click',()=>{state.fileName='';testText.value='Try these: hello@sample.dev, +1 (415) 555-0132, https://regex.studio/guide and 2026-11-17. A bad address is name@.';setSourceMode('text');runMatch();});
+  $('sample').addEventListener('click',()=>{state.file=null;state.fileName='';fileInput.value='';$('file-info').textContent='No file loaded. Its contents stay in this browser.';testText.value='Try these: hello@sample.dev, +1 (415) 555-0132, https://regex.studio/guide and 2026-11-17. A bad address is name@.';setSourceMode('text');});
   pattern.addEventListener('input',()=>{state.currentRecipe=null;document.querySelectorAll('.recipe').forEach(button=>button.setAttribute('aria-pressed','false'));runMatch();});
   testText.addEventListener('input',runMatch); flags.forEach(flag=>flag.addEventListener('change',runMatch));
   $('preview-button').addEventListener('click',()=>{
     const target=$('preview-output');
+    if(state.sourceMode==='file'){target.hidden=false;target.textContent='Replacement preview is available for pasted text, not files.';return;}
     if(!state.valid){target.hidden=false;target.textContent='Fix the expression before previewing a replacement.';return;}
     try {const regex=new RegExp(pattern.value,activeFlags());target.hidden=false;target.textContent=testText.value.replace(regex,$('replacement').value) || 'The replacement preview is empty.';}
     catch(error){target.hidden=false;target.textContent=error.message;}
